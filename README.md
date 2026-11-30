@@ -1,6 +1,7 @@
 # WindsMin Windows user backup
 ![Last commit](https://img.shields.io/github/last-commit/Rodping/WindsMin)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-blue)](https://polyformproject.org/licenses/noncommercial/1.0.0/)
+![Repo size](https://img.shields.io/github/repo-size/Rodping/WindsMin)
 
 This project contains a script for copying user-profile files from Windows
 disks while running Debian GNU/Linux 13.7 (Trixie) from a USB drive installed
