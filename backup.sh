@@ -6,13 +6,20 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-apt-get update
-apt-get install -y --no-install-recommends \
+# Package installation is best-effort: continue with already-installed tools
+# when the machine is offline or the package repositories are unavailable.
+if ! apt-get update >/dev/null 2>&1; then
+    echo "Warning: apt package lists could not be updated; continuing with installed packages." >&2
+fi
+
+if ! apt-get install -y --no-install-recommends \
     python3 \
     python3-tqdm \
     util-linux \
     ntfs-3g \
-    git
+    git >/dev/null 2>&1; then
+    echo "Warning: package installation failed; continuing with installed packages." >&2
+fi
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 git -C "$SCRIPT_DIR" pull
