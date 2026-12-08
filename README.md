@@ -70,6 +70,13 @@ tree. Excluded directories are omitted from the copy and the tree files. Tree
 files record names and directory structure only; they do not contain file
 contents. The script also skips symbolic links and junctions.
 
+Windows `.lnk` shortcut files are copied as ordinary files. During copying,
+the script saves any target it can read from the shortcut metadata to
+`shortcut_targets.jsonl` in that backup set's directory. The report includes
+the source volume ID, shortcut path, target (if found), and status. It does not
+follow the target, connect to network shares, or copy files referenced by the
+shortcut. Network-share access must be authorized and configured separately.
+
 ## Backup destination
 
 The script automatically selects a writable partition on a removable USB
