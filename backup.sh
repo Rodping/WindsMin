@@ -26,4 +26,4 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if ! git -C "$SCRIPT_DIR" pull >/dev/null 2>&1; then
     echo "Warning: GitHub is unavailable; continuing with the local version." >&2
 fi
-exec python3 "$SCRIPT_DIR/backup_users_to_usb.py"
+exec python3 "$SCRIPT_DIR/backup_users_to_usb.py" "$@"
