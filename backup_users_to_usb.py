@@ -92,8 +92,17 @@ def run_in_background(
             worker.join(timeout=0.1)
     except KeyboardInterrupt:
         cancel_event.set()
+        print(
+            "\nCtrl+C received; stopping the backup after the current filesystem operation...",
+            file=sys.stderr,
+            flush=True,
+        )
         if worker.ident is not None:
-            worker.join()
+            while worker.is_alive():
+                try:
+                    worker.join(timeout=0.1)
+                except KeyboardInterrupt:
+                    cancel_event.set()
         if errors and not isinstance(errors[0], BackupCancelled):
             raise RuntimeError(
                 f"Backup failed while stopping: {errors[0]}"
@@ -734,9 +743,19 @@ def find_user_volumes(
 
         yield user_volumes
     finally:
+        cleanup_errors = []
         for mountpoint in reversed(temporary_mounts):
-            unmount(mountpoint)
+            try:
+                unmount(mountpoint)
+            except RuntimeError as error:
+                cleanup_errors.append(error)
+                continue
             os.rmdir(mountpoint)
+        if cleanup_errors:
+            raise RuntimeError(
+                "Could not clean up temporary Windows mounts: "
+                + "; ".join(str(error) for error in cleanup_errors)
+            ) from cleanup_errors[0]
 
 
 def sanitize_filename(value: str) -> str:
@@ -968,8 +987,13 @@ class ProgressJournal:
 
     CHECKPOINT_EVERY_FILES = 64
 
-    def __init__(self, handle):
+    def __init__(
+        self,
+        handle,
+        cancel_event: threading.Event | None = None,
+    ):
         self.handle = handle
+        self.cancel_event = cancel_event
         self.pending_directories: set[Path] = set()
         self.pending_records = 0
 
@@ -988,6 +1012,8 @@ class ProgressJournal:
 
     def sync(self) -> None:
         for directory in self.pending_directories:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                break
             directory_fd = os.open(
                 directory,
                 os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
@@ -1189,7 +1215,7 @@ def copy_application_roots(
         "a",
         encoding="utf-8",
     ) as shortcut_handle:
-        journal = ProgressJournal(progress_handle)
+        journal = ProgressJournal(progress_handle, cancel_event)
         try:
             for root in roots:
                 print(f"Copying {root.label}...")
@@ -1499,7 +1525,7 @@ def copy_users_to_usb(
         "w",
         encoding="utf-8",
     ) as shortcut_handle:
-        journal = ProgressJournal(progress_handle)
+        journal = ProgressJournal(progress_handle, cancel_event)
         try:
             for volume in volumes:
                 users_src = volume.root / "Users"
