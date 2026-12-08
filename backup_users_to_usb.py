@@ -63,6 +63,46 @@ class SkipCurrentUser(Exception):
     pass
 
 
+class BackupCancelled(Exception):
+    pass
+
+
+def raise_if_cancelled(cancel_event: threading.Event) -> None:
+    if cancel_event.is_set():
+        raise BackupCancelled
+
+
+def run_in_background(
+    task: Callable[[], None],
+    cancel_event: threading.Event,
+) -> None:
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            task()
+        except Exception as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=run, name="backup-worker")
+    try:
+        worker.start()
+        while worker.is_alive():
+            worker.join(timeout=0.1)
+    except KeyboardInterrupt:
+        cancel_event.set()
+        if worker.ident is not None:
+            worker.join()
+        if errors and not isinstance(errors[0], BackupCancelled):
+            raise RuntimeError(
+                f"Backup failed while stopping: {errors[0]}"
+            ) from errors[0]
+        raise
+
+    if errors:
+        raise errors[0]
+
+
 class TeeTextIO:
     def __init__(self, terminal, log_file) -> None:
         self.terminal = terminal
@@ -521,6 +561,7 @@ EXCLUDED_DIRS = {
     "Public",
 }
 APPLICATIONS_FREE_SPACE_RESERVE = 5 * 1024**3
+COPY_CHUNK_SIZE = 1024**2
 NTFS_FILESYSTEMS = {"ntfs", "ntfs3"}
 MOUNTABLE_FILESYSTEMS = NTFS_FILESYSTEMS | {
     "exfat",
@@ -722,7 +763,10 @@ def write_directory_tree(
     summary: BackupSummary,
     prefix: str = "",
     skip_check: Callable[[], bool] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
+    if cancel_event is not None:
+        raise_if_cancelled(cancel_event)
     if skip_check is not None and skip_check():
         raise SkipCurrentUser
 
@@ -737,18 +781,29 @@ def write_directory_tree(
         )
 
     for index, entry in enumerate(entries):
+        if cancel_event is not None:
+            raise_if_cancelled(cancel_event)
         if skip_check is not None and skip_check():
             raise SkipCurrentUser
         connector = "└── " if index == len(entries) - 1 else "├── "
         handle.write(f"{prefix}{connector}{entry.name}\n")
         if entry.is_dir(follow_symlinks=False):
             next_prefix = prefix + ("    " if index == len(entries) - 1 else "│   ")
-            write_directory_tree(entry, handle, summary, next_prefix, skip_check)
+            write_directory_tree(
+                entry,
+                handle,
+                summary,
+                next_prefix,
+                skip_check,
+                cancel_event,
+            )
         elif entry.is_file(follow_symlinks=False):
             summary.add_file(entry.stat(follow_symlinks=False).st_size)
 
     if skip_check is not None and skip_check():
         raise SkipCurrentUser
+    if cancel_event is not None:
+        raise_if_cancelled(cancel_event)
 
 
 def save_directory_trees(
@@ -756,6 +811,7 @@ def save_directory_trees(
     out_dir: Path,
     skip_listener: CtrlSpaceSkipListener,
     skipped_users: set[tuple[str, str]],
+    cancel_event: threading.Event,
 ) -> BackupSummary:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = BackupSummary()
@@ -772,8 +828,10 @@ def save_directory_trees(
         )
 
     for volume in volumes:
+        raise_if_cancelled(cancel_event)
         users_root = volume.root / "Users"
         for user_dir in iter_real_user_dirs(users_root):
+            raise_if_cancelled(cancel_event)
             device_name = Path(volume.device).name or "unknown"
             file_name = f"{sanitize_filename(device_name)}_{user_dir.name}_tree.txt"
             tree_path = out_dir / file_name
@@ -804,6 +862,7 @@ def save_directory_trees(
                         handle,
                         user_summary,
                         skip_check=skip_listener.skip_requested,
+                        cancel_event=cancel_event,
                     )
                 os.replace(temp_path, tree_path)
             except SkipCurrentUser:
@@ -836,7 +895,11 @@ def get_source_backup_dir(volumes: list[UserVolume], out_dir: Path) -> Path:
     return out_dir / f"source_{fingerprint}"
 
 
-def load_completed_files(progress_file: Path, source_ids: list[str]) -> dict[str, dict]:
+def load_completed_files(
+    progress_file: Path,
+    source_ids: list[str],
+    cancel_event: threading.Event,
+) -> dict[str, dict]:
     completed = {}
     with open(progress_file, encoding="utf-8") as handle:
         first_line = handle.readline()
@@ -857,6 +920,7 @@ def load_completed_files(progress_file: Path, source_ids: list[str]) -> dict[str
             )
 
         for line_number, line in enumerate(handle, start=2):
+            raise_if_cancelled(cancel_event)
             try:
                 record = json.loads(line)
             except json.JSONDecodeError as error:
@@ -958,9 +1022,12 @@ def iter_backup_directories(
     users_root: Path,
     skipped_user_dirs: set[str] | None = None,
     excluded_dirs: set[str] | frozenset[str] = EXCLUDED_DIRS,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[tuple[Path, list[os.DirEntry[str]], list[os.DirEntry[str]]]]:
     pending = [users_root]
     while pending:
+        if cancel_event is not None:
+            raise_if_cancelled(cancel_event)
         current_root = pending.pop()
         with os.scandir(current_root) as scan:
             entries = list(scan)
@@ -968,6 +1035,8 @@ def iter_backup_directories(
         directories = []
         files = []
         for entry in entries:
+            if cancel_event is not None:
+                raise_if_cancelled(cancel_event)
             if entry.name in excluded_dirs or entry.is_symlink():
                 continue
             if (
@@ -1039,6 +1108,7 @@ def get_application_backup_roots(
 def summarize_application_roots(
     roots: list[BackupTreeRoot],
     completed_files: dict[str, dict],
+    cancel_event: threading.Event,
 ) -> tuple[BackupSummary, int]:
     summary = BackupSummary()
     net_additional_bytes = 0
@@ -1048,8 +1118,10 @@ def summarize_application_roots(
         for _, _, files in iter_backup_directories(
             root.source,
             excluded_dirs=frozenset(),
+            cancel_event=cancel_event,
         ):
             for file_entry in files:
+                raise_if_cancelled(cancel_event)
                 source_file = Path(file_entry.path)
                 source_stat = file_entry.stat(follow_symlinks=False)
                 relative_path = source_file.relative_to(root.source)
@@ -1099,6 +1171,7 @@ def copy_application_roots(
     completed_files: dict[str, dict],
     total_bytes: int,
     shortcut_report: Path,
+    cancel_event: threading.Event,
 ) -> None:
     shortcut_counts = {"resolved": 0, "unresolved": 0, "read_error": 0}
     print("Copying AppData and installed application folders...")
@@ -1107,7 +1180,8 @@ def copy_application_roots(
         total=total_bytes,
         desc="Copying apps",
         bar_format="{desc}: {percentage:3.0f}%",
-        mininterval=3,
+        mininterval=0.1,
+        miniters=1,
         dynamic_ncols=True,
     ) as pbar, open(progress_file, "a", encoding="utf-8") as progress_handle, open(
         shortcut_report,
@@ -1121,6 +1195,7 @@ def copy_application_roots(
                 for current_root, directories, files in iter_backup_directories(
                     root.source,
                     excluded_dirs=frozenset(),
+                    cancel_event=cancel_event,
                 ):
                     relative_root = current_root.relative_to(root.source)
                     target_dir = root.destination / relative_root
@@ -1129,6 +1204,7 @@ def copy_application_roots(
                         (target_dir / directory.name).mkdir(exist_ok=True)
 
                     for file_entry in files:
+                        raise_if_cancelled(cancel_event)
                         source_file = Path(file_entry.path)
                         source_stat = file_entry.stat(follow_symlinks=False)
                         relative_path = source_file.relative_to(root.source)
@@ -1158,10 +1234,14 @@ def copy_application_roots(
                             pbar.update(signature["size"])
                             continue
 
-                        copy_file_atomically(source_file, destination)
+                        copy_file_atomically(
+                            source_file,
+                            destination,
+                            cancel_event,
+                            pbar.update,
+                        )
                         journal.record(progress_key, signature, destination.parent)
                         completed_files[progress_key] = signature
-                        pbar.update(signature["size"])
         finally:
             journal.sync()
             shortcut_handle.flush()
@@ -1175,7 +1255,12 @@ def copy_application_roots(
     )
 
 
-def copy_file_atomically(source: Path, destination: Path) -> None:
+def copy_file_atomically(
+    source: Path,
+    destination: Path,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[int], None] | None = None,
+) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     file_descriptor, temporary_name = tempfile.mkstemp(
         prefix=".windsmin-copy-",
@@ -1185,9 +1270,21 @@ def copy_file_atomically(source: Path, destination: Path) -> None:
     os.close(file_descriptor)
     temporary_path = Path(temporary_name)
     try:
-        shutil.copy2(source, temporary_path)
-        with open(temporary_path, "rb") as copied_file:
+        with open(source, "rb") as source_file, open(temporary_path, "wb") as copied_file:
+            while True:
+                if cancel_event is not None:
+                    raise_if_cancelled(cancel_event)
+                chunk = source_file.read(COPY_CHUNK_SIZE)
+                if not chunk:
+                    break
+                copied_file.write(chunk)
+                if progress_callback is not None:
+                    progress_callback(len(chunk))
+            shutil.copystat(source, temporary_path, follow_symlinks=False)
+            copied_file.flush()
             os.fsync(copied_file.fileno())
+        if cancel_event is not None:
+            raise_if_cancelled(cancel_event)
         os.replace(temporary_path, destination)
     finally:
         temporary_path.unlink(missing_ok=True)
@@ -1331,10 +1428,15 @@ def save_shortcut_target(
     return status
 
 
-def remove_abandoned_temporary_files(out_dir: Path) -> None:
+def remove_abandoned_temporary_files(
+    out_dir: Path,
+    cancel_event: threading.Event,
+) -> None:
     for root, dirs, files in os.walk(out_dir):
+        raise_if_cancelled(cancel_event)
         dirs.sort()
         for file_name in files:
+            raise_if_cancelled(cancel_event)
             if (
                 file_name.startswith((".windsmin-copy-", ".windsmin-tree-"))
                 and file_name.endswith(".partial")
@@ -1349,17 +1451,19 @@ def copy_users_to_usb(
     completed_files: dict[str, dict],
     total_bytes: int,
     skipped_users: set[tuple[str, str]],
+    cancel_event: threading.Event,
 ) -> None:
     windows_volume_count = sum(volume.is_windows_installation for volume in volumes)
     shortcut_report = dst / "shortcut_targets.jsonl"
     shortcut_counts = {"resolved": 0, "unresolved": 0, "read_error": 0}
-    print("Copying files. Progress is shown as a percentage and refreshes every 3 seconds.")
+    print("Copying files. Progress refreshes approximately every 0.1 seconds.")
 
     with tqdm(
         total=total_bytes,
         desc="Copying Users",
         bar_format="{desc}: {percentage:3.0f}%",
-        mininterval=3,
+        mininterval=0.1,
+        miniters=1,
         dynamic_ncols=True,
     ) as pbar, open(progress_file, "a", encoding="utf-8") as progress_handle, open(
         shortcut_report,
@@ -1381,6 +1485,7 @@ def copy_users_to_usb(
                 for current_root, dirs, files in iter_backup_directories(
                     users_src,
                     skipped_user_dirs,
+                    cancel_event=cancel_event,
                 ):
                     target_dir = users_dst / current_root.relative_to(users_src)
                     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1390,6 +1495,7 @@ def copy_users_to_usb(
                         (target_dir / directory.name).mkdir(exist_ok=True)
 
                     for file_entry in files:
+                        raise_if_cancelled(cancel_event)
                         source_file = Path(file_entry.path)
                         source_stat = file_entry.stat(follow_symlinks=False)
                         relative_to_users = source_file.relative_to(users_src)
@@ -1417,10 +1523,14 @@ def copy_users_to_usb(
                             pbar.update(signature["size"])
                             continue
 
-                        copy_file_atomically(source_file, destination)
+                        copy_file_atomically(
+                            source_file,
+                            destination,
+                            cancel_event,
+                            pbar.update,
+                        )
                         journal.record(progress_key, signature, destination.parent)
                         completed_files[progress_key] = signature
-                        pbar.update(signature["size"])
         finally:
             journal.sync()
             shortcut_handle.flush()
@@ -1455,6 +1565,86 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def run_backup_workflow(
+    volumes: list[UserVolume],
+    out_dir: Path,
+    progress_file: Path,
+    resume: bool,
+    include_apps: bool,
+    cancel_event: threading.Event,
+) -> None:
+    raise_if_cancelled(cancel_event)
+    if resume:
+        completed_files = load_completed_files(
+            progress_file,
+            sorted(volume.identity for volume in volumes),
+            cancel_event,
+        )
+    else:
+        start_progress_file(progress_file, volumes)
+        completed_files = {}
+
+    remove_abandoned_temporary_files(out_dir, cancel_event)
+    skipped_users: set[tuple[str, str]] = set()
+    with capture_ctrl_space() as skip_listener:
+        summary = save_directory_trees(
+            volumes,
+            out_dir,
+            skip_listener,
+            skipped_users,
+            cancel_event,
+        )
+    required_gib = summary.total_bytes / (1024**3)
+    print(
+        f"Backup size: {required_gib:.2f} GiB "
+        f"({summary.file_count:,} files)."
+    )
+    if skipped_users:
+        skipped_names = ", ".join(sorted(user_name for _, user_name in skipped_users))
+        print(f"Skipped users for this run: {skipped_names}")
+
+    print("\nCopying user folders to the backup destination...")
+    copy_users_to_usb(
+        volumes,
+        out_dir,
+        progress_file,
+        completed_files,
+        summary.total_bytes,
+        skipped_users,
+        cancel_event,
+    )
+
+    if include_apps:
+        app_roots = get_application_backup_roots(volumes, out_dir, skipped_users)
+        app_summary, app_required_bytes = summarize_application_roots(
+            app_roots,
+            completed_files,
+            cancel_event,
+        )
+        app_size_gib = app_summary.total_bytes / (1024**3)
+        print(
+            f"Optional application data: {app_size_gib:.2f} GiB across "
+            f"{app_summary.file_count:,} files."
+        )
+        if app_roots:
+            require_application_backup_space(out_dir, app_required_bytes)
+            copy_application_roots(
+                app_roots,
+                progress_file,
+                completed_files,
+                app_summary.total_bytes,
+                out_dir / "shortcut_targets.jsonl",
+                cancel_event,
+            )
+        else:
+            print("No AppData or standard application folders found.")
+
+    raise_if_cancelled(cancel_event)
+    progress_file.unlink(missing_ok=True)
+    print("\nBackup completed" + (" with application data." if include_apps else "."))
+    print(f"Directory trees and backup saved to: {out_dir}")
+
+
 def main(argv: list[str] | None = None):
     global USB
 
@@ -1485,92 +1675,25 @@ def main(argv: list[str] | None = None):
                     print(f"Found {len(volumes)} volume(s) with a Users folder.")
                     out_dir = get_source_backup_dir(volumes, USB / "windows_backup")
                     out_dir.mkdir(parents=True, exist_ok=True)
-
                     progress_file = out_dir / ".resume.jsonl"
-                    if progress_file.exists():
-                        resume = ask_to_resume(progress_file, volumes)
-                    else:
-                        resume = False
-
-                    if resume:
-                        completed_files = load_completed_files(
+                    resume = (
+                        ask_to_resume(progress_file, volumes)
+                        if progress_file.exists()
+                        else False
+                    )
+                    cancel_event = threading.Event()
+                    run_in_background(
+                        lambda: run_backup_workflow(
+                            volumes,
+                            out_dir,
                             progress_file,
-                            sorted(volume.identity for volume in volumes),
-                        )
-                    else:
-                        start_progress_file(progress_file, volumes)
-                        completed_files = {}
-
-                    remove_abandoned_temporary_files(out_dir)
-                    skipped_users: set[tuple[str, str]] = set()
-                    with capture_ctrl_space() as skip_listener:
-                        summary = save_directory_trees(
-                            volumes,
-                            out_dir,
-                            skip_listener,
-                            skipped_users,
-                        )
-                    required_gib = summary.total_bytes / (1024**3)
-                    print(
-                        f"Backup size: {required_gib:.2f} GiB "
-                        f"({summary.file_count:,} files)."
+                            resume,
+                            args.apps,
+                            cancel_event,
+                        ),
+                        cancel_event,
                     )
-                    if skipped_users:
-                        skipped_names = ", ".join(
-                            sorted(user_name for _, user_name in skipped_users)
-                        )
-                        print(f"Skipped users for this run: {skipped_names}")
-
-                    print("\nCopying user folders to the backup destination...")
-                    copy_users_to_usb(
-                        volumes,
-                        out_dir,
-                        progress_file,
-                        completed_files,
-                        summary.total_bytes,
-                        skipped_users,
-                    )
-
-                    if args.apps:
-                        app_roots = get_application_backup_roots(
-                            volumes,
-                            out_dir,
-                            skipped_users,
-                        )
-                        app_summary, app_required_bytes = summarize_application_roots(
-                            app_roots,
-                            completed_files,
-                        )
-                        app_size_gib = app_summary.total_bytes / (1024**3)
-                        print(
-                            f"Optional application data: {app_size_gib:.2f} GiB across "
-                            f"{app_summary.file_count:,} files."
-                        )
-                        if app_roots:
-                            require_application_backup_space(
-                                out_dir,
-                                app_required_bytes,
-                            )
-                            copy_application_roots(
-                                app_roots,
-                                progress_file,
-                                completed_files,
-                                app_summary.total_bytes,
-                                out_dir / "shortcut_targets.jsonl",
-                            )
-                        else:
-                            print("No AppData or standard application folders found.")
-
-                    progress_file.unlink(missing_ok=True)
-                    print(
-                        "\nBackup completed"
-                        + (" with application data." if args.apps else ".")
-                    )
-                    print(f"Directory trees and backup saved to: {out_dir}")
-            except (FileNotFoundError, RuntimeError) as error:
-                print(error, file=sys.stderr)
-                sys.exit(1)
-            except KeyboardInterrupt:
+            except (BackupCancelled, KeyboardInterrupt):
                 print(
                     "\nBackup stopped. Completed files and progress were saved. "
                     "Run the script again with the same source disk to choose whether "
@@ -1578,6 +1701,9 @@ def main(argv: list[str] | None = None):
                     file=sys.stderr,
                 )
                 sys.exit(130)
+            except (FileNotFoundError, RuntimeError) as error:
+                print(error, file=sys.stderr)
+                sys.exit(1)
     except OSError as error:
         print(
             f"Backup or log I/O failed: {error}",

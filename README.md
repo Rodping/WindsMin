@@ -160,7 +160,9 @@ disks without stable UUIDs can affect identification.
 While the script scans a profile, press `Ctrl+Space` to skip that user's tree
 and files for the current run in an interactive terminal. It does not remove
 files or reports copied previously. During copying, a percentage progress bar
-refreshes about every three seconds.
+refreshes about every 0.1 seconds and advances as each file is read. Backup
+scanning and copying run in a worker thread so `Ctrl+C` can request a prompt
+stop; an in-progress file is discarded before publication when interrupted.
 
 ## Delete backups
 
