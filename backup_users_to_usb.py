@@ -15,7 +15,7 @@ import termios
 import threading
 import time
 import tty
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Generator, Iterator
@@ -1446,6 +1446,12 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
             "Program Files (x86), while preserving a 5 GiB free-space reserve"
         ),
     )
+    parser.add_argument(
+        "--no-logs",
+        "-no-logs",
+        action="store_true",
+        help="do not save terminal output to a log file",
+    )
     return parser.parse_args(argv)
 
 
@@ -1462,8 +1468,14 @@ def main(argv: list[str] | None = None):
         sys.exit(1)
 
     try:
-        with log_terminal_output(USB / "windows_backup" / "logs") as log_path:
-            print(f"Terminal output is also being saved to: {log_path}")
+        log_context = (
+            nullcontext(None)
+            if args.no_logs
+            else log_terminal_output(USB / "windows_backup" / "logs")
+        )
+        with log_context as log_path:
+            if log_path is not None:
+                print(f"Terminal output is also being saved to: {log_path}")
             print_hardware_security_status(bitlocker_partitions)
             print(f"Using backup target: {USB}")
             print(f"Backup files will be written to: {USB / 'windows_backup'}")

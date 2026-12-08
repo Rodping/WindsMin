@@ -45,7 +45,8 @@ Treat backup data as private.
   discovered or guaranteed.
 - Shortcut `.lnk` targets are recorded in `shortcut_targets.jsonl`; targets
   are not followed. Per-run terminal logs are written under
-  `windows_backup/logs/`.
+  `windows_backup/logs/` by default. `--no-logs` (also accepted as
+  `-no-logs`) disables log-file creation without suppressing terminal output.
 - The script mounts source partitions read-only when it mounts them itself.
   Preserve that safety property. It must not format disks or delete unrelated
   destination data.

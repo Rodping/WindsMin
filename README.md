@@ -1,6 +1,9 @@
 # WindsMin
 
 ![Last commit](https://img.shields.io/github/last-commit/Rodping/WindsMin)
+![Repository size](https://img.shields.io/github/repo-size/Rodping/WindsMin)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)
+![Platform: Debian GNU/Linux](https://img.shields.io/badge/Platform-Debian%20GNU%2FLinux-A81D33)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-blue)](https://polyformproject.org/licenses/noncommercial/1.0.0/)
 
 WindsMin is a Debian GNU/Linux command-line tool for authorized backup and
@@ -25,6 +28,15 @@ For user `AppData` and standard Windows application folders:
 ```sh
 sudo sh backup.sh --apps
 ```
+
+To disable the timestamped terminal-output log, add `--no-logs` (or
+`-no-logs`):
+
+```sh
+sudo sh backup.sh --no-logs
+```
+
+Options can be combined, for example `sudo sh backup.sh --apps --no-logs`.
 
 The launcher best-effort updates packages and the local repository, then starts
 `backup_users_to_usb.py`. It does not require `/mnt/usb`; the backup target is
@@ -114,6 +126,7 @@ The ID is based on source filesystem UUIDs, falling back to Linux device names
 when a UUID is unavailable.
 Terminal output is additionally saved as a timestamped file under
 `windows_backup/logs/`.
+Use `--no-logs` to skip creating a log file; terminal output remains visible.
 
 The destination must be writable. The script does not format or erase it; if
 the selected partition is not mounted, it mounts it read/write and leaves it
