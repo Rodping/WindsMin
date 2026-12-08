@@ -1243,7 +1243,7 @@ def main():
         sys.exit(1)
 
     try:
-        with log_terminal_output(USB / "WindsMin_backup") as log_path:
+        with log_terminal_output(USB / "windows_backup" / "logs") as log_path:
             print(f"Terminal output is also being saved to: {log_path}")
             print_hardware_security_status(bitlocker_partitions)
             print(f"Using backup target: {USB}")

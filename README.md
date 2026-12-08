@@ -115,10 +115,11 @@ Backups are stored in a `windows_backup` directory on the selected partition:
 ```
 
 Terminal output and errors from each backup run are also saved to a uniquely
-named `.log` file under `<backup partition>/WindsMin_backup/`. Output remains
-visible in the terminal. The log starts after the backup destination has been
-identified; failures that happen before that point can only be shown in the
-terminal.
+named `.log` file under `<backup partition>/windows_backup/logs/`. The filename
+includes the date and time, for example `backup_20261208_153102_123456789.log`.
+Output remains visible in the terminal. The log starts after the backup
+destination has been identified; failures that happen before that point can
+only be shown in the terminal.
 
 When multiple Windows installations are found, their profiles are placed under
 `OtherVolumes/<device>/Users/` to avoid mixing them. Make sure the data
