@@ -70,6 +70,13 @@ tree. Excluded directories are omitted from the copy and the tree files. Tree
 files record names and directory structure only; they do not contain file
 contents. The script also skips symbolic links and junctions.
 
+Windows `.lnk` shortcut files are copied as ordinary files. During copying,
+the script saves any target it can read from the shortcut metadata to
+`shortcut_targets.jsonl` in that backup set's directory. The report includes
+the source volume ID, shortcut path, target (if found), and status. It does not
+follow the target, connect to network shares, or copy files referenced by the
+shortcut. Network-share access must be authorized and configured separately.
+
 ## Backup destination
 
 The script automatically selects a writable partition on a removable USB
@@ -106,6 +113,13 @@ Backups are stored in a `windows_backup` directory on the selected partition:
     ├── OtherVolumes/<device>/Users/     # Profiles from other volumes/installations
     └── <device>_<user>_tree.txt         # One directory tree per profile
 ```
+
+Terminal output and errors from each backup run are also saved to a uniquely
+named `.log` file under `<backup partition>/windows_backup/logs/`. The filename
+includes the date and time, for example `backup_20261208_153102_123456789.log`.
+Output remains visible in the terminal. The log starts after the backup
+destination has been identified; failures that happen before that point can
+only be shown in the terminal.
 
 When multiple Windows installations are found, their profiles are placed under
 `OtherVolumes/<device>/Users/` to avoid mixing them. Make sure the data

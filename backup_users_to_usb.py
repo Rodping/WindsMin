@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 import hashlib
 import json
+import ntpath
 import os
 import re
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import termios
 import threading
+import time
 import tty
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Generator, Iterator
@@ -57,6 +60,47 @@ class BackupSummary:
 
 class SkipCurrentUser(Exception):
     pass
+
+
+class TeeTextIO:
+    def __init__(self, terminal, log_file) -> None:
+        self.terminal = terminal
+        self.log_file = log_file
+
+    def write(self, text: str) -> int:
+        self.terminal.write(text)
+        self.log_file.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        self.terminal.flush()
+        self.log_file.flush()
+
+    def isatty(self) -> bool:
+        return self.terminal.isatty()
+
+    def fileno(self) -> int:
+        return self.terminal.fileno()
+
+    @property
+    def encoding(self):
+        return self.terminal.encoding
+
+    @property
+    def errors(self):
+        return self.terminal.errors
+
+
+@contextmanager
+def log_terminal_output(log_dir: Path) -> Generator[Path, None, None]:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    log_path = log_dir / f"backup_{timestamp}_{time.time_ns() % 1_000_000_000:09d}.log"
+    with open(log_path, "x", encoding="utf-8", buffering=1) as log_file:
+        stdout_tee = TeeTextIO(sys.stdout, log_file)
+        stderr_tee = TeeTextIO(sys.stderr, log_file)
+        with redirect_stdout(stdout_tee), redirect_stderr(stderr_tee):
+            yield log_path
 
 
 class CtrlSpaceSkipListener:
@@ -946,6 +990,144 @@ def copy_file_atomically(source: Path, destination: Path) -> None:
         temporary_path.unlink(missing_ok=True)
 
 
+def shortcut_target(data: bytes) -> str | None:
+    if len(data) < 0x4C or data[:4] != b"\x4c\x00\x00\x00":
+        return None
+
+    flags = struct.unpack_from("<I", data, 0x14)[0]
+    cursor = 0x4C
+    if flags & 0x1:
+        if cursor + 2 > len(data):
+            return None
+        cursor += 2 + struct.unpack_from("<H", data, cursor)[0]
+
+    def read_null_terminated(offset: int, wide: bool) -> str | None:
+        if offset <= 0 or offset >= len(data):
+            return None
+        terminator = b"\x00\x00" if wide else b"\x00"
+        end = offset
+        while end < len(data):
+            if wide:
+                end += 2
+                if data[end - 2 : end] == terminator:
+                    break
+            else:
+                if data[end : end + 1] == terminator:
+                    break
+                end += 1
+        else:
+            return None
+        try:
+            return data[offset : end - (len(terminator) if wide else 0)].decode(
+                "utf-16le" if wide else "cp1252",
+                errors="replace",
+            )
+        except UnicodeDecodeError:
+            return None
+
+    def link_info_string(base: int, offset: int, wide_offset: int) -> str | None:
+        if not offset:
+            return None
+        if wide_offset and base + wide_offset + 2 <= len(data):
+            value = read_null_terminated(base + wide_offset, True)
+            if value is not None:
+                return value
+        return read_null_terminated(base + offset, False)
+
+    if flags & 0x2 and cursor + 0x1C <= len(data):
+        info_size, info_header_size = struct.unpack_from("<II", data, cursor)
+        if info_size >= 0x1C and cursor + info_size <= len(data):
+            _, local_offset, network_offset, suffix_offset = struct.unpack_from(
+                "<IIII", data, cursor + 8
+            )
+            local_wide_offset = suffix_wide_offset = 0
+            if info_header_size >= 0x24 and cursor + 0x24 <= len(data):
+                local_wide_offset, suffix_wide_offset = struct.unpack_from(
+                    "<II", data, cursor + 28
+                )
+            suffix = link_info_string(cursor, suffix_offset, suffix_wide_offset) or ""
+            local_path = link_info_string(cursor, local_offset, local_wide_offset)
+            if local_path:
+                return ntpath.normpath(ntpath.join(local_path, suffix))
+
+            if network_offset and cursor + network_offset + 0x14 <= len(data):
+                network = cursor + network_offset
+                network_size, = struct.unpack_from("<I", data, network)
+                if network_size >= 0x14 and network + network_size <= len(data):
+                    net_name_offset, = struct.unpack_from("<I", data, network + 8)
+                    net_name_wide_offset = 0
+                    if network_size >= 0x1C:
+                        net_name_wide_offset, = struct.unpack_from(
+                            "<I", data, network + 20
+                        )
+                    net_name = link_info_string(
+                        network,
+                        net_name_offset,
+                        net_name_wide_offset,
+                    )
+                    if net_name:
+                        return ntpath.normpath(ntpath.join(net_name, suffix))
+
+    if flags & 0x80:
+        encoding = "utf-16le"
+        unit_size = 2
+    else:
+        encoding = "cp1252"
+        unit_size = 1
+    string_flags = (
+        (0x4, "name"),
+        (0x8, "relative"),
+        (0x10, "working"),
+        (0x20, "arguments"),
+        (0x40, "icon"),
+    )
+    for flag, kind in string_flags:
+        if not flags & flag:
+            continue
+        if cursor + 2 > len(data):
+            return None
+        char_count, = struct.unpack_from("<H", data, cursor)
+        cursor += 2
+        byte_count = char_count * unit_size
+        if cursor + byte_count > len(data):
+            return None
+        if kind == "relative":
+            return data[cursor : cursor + byte_count].decode(
+                encoding,
+                errors="replace",
+            )
+        cursor += byte_count
+    return None
+
+
+def save_shortcut_target(
+    handle,
+    path: Path,
+    identity: str,
+    relative_path: Path,
+) -> str:
+    try:
+        target = shortcut_target(path.read_bytes())
+    except OSError as error:
+        record = {
+            "source_id": identity,
+            "path": relative_path.as_posix(),
+            "status": "read_error",
+            "error": str(error),
+        }
+        status = "read_error"
+    else:
+        record = {
+            "source_id": identity,
+            "path": relative_path.as_posix(),
+            "target": target,
+            "status": "resolved" if target else "unresolved",
+        }
+        status = record["status"]
+    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return status
+
+
 def remove_abandoned_temporary_files(out_dir: Path) -> None:
     for root, dirs, files in os.walk(out_dir):
         dirs.sort()
@@ -966,6 +1148,8 @@ def copy_users_to_usb(
     skipped_users: set[tuple[str, str]],
 ) -> None:
     windows_volume_count = sum(volume.is_windows_installation for volume in volumes)
+    shortcut_report = dst / "shortcut_targets.jsonl"
+    shortcut_counts = {"resolved": 0, "unresolved": 0, "read_error": 0}
     print("Copying files. Progress is shown as a percentage and refreshes every 3 seconds.")
 
     with tqdm(
@@ -974,7 +1158,11 @@ def copy_users_to_usb(
         bar_format="{desc}: {percentage:3.0f}%",
         mininterval=3,
         dynamic_ncols=True,
-    ) as pbar, open(progress_file, "a", encoding="utf-8") as progress_handle:
+    ) as pbar, open(progress_file, "a", encoding="utf-8") as progress_handle, open(
+        shortcut_report,
+        "w",
+        encoding="utf-8",
+    ) as shortcut_handle:
         journal = ProgressJournal(progress_handle)
         try:
             for volume in volumes:
@@ -1003,6 +1191,14 @@ def copy_users_to_usb(
                         source_stat = file_entry.stat(follow_symlinks=False)
                         relative_to_users = source_file.relative_to(users_src)
                         destination = users_dst / relative_to_users
+                        if source_file.suffix.casefold() == ".lnk":
+                            status = save_shortcut_target(
+                                shortcut_handle,
+                                source_file,
+                                volume.identity,
+                                relative_to_users,
+                            )
+                            shortcut_counts[status] += 1
                         progress_key = f"{volume.identity}/{relative_to_users.as_posix()}"
                         signature = {
                             "size": source_stat.st_size,
@@ -1024,7 +1220,15 @@ def copy_users_to_usb(
                         pbar.update(signature["size"])
         finally:
             journal.sync()
+            shortcut_handle.flush()
+            os.fsync(shortcut_handle.fileno())
         pbar.refresh()
+    print(
+        f"Shortcut target report saved to {shortcut_report} "
+        f"({shortcut_counts['resolved']} resolved, "
+        f"{shortcut_counts['unresolved']} unresolved, "
+        f"{shortcut_counts['read_error']} read errors)."
+    )
 
 
 def main():
@@ -1033,80 +1237,89 @@ def main():
     try:
         partitions = list_partitions()
         bitlocker_partitions = detect_bitlocker_partitions(partitions)
-        print_hardware_security_status(bitlocker_partitions)
         USB = resolve_backup_root(partitions)
     except (FileNotFoundError, RuntimeError) as error:
         print(error, file=sys.stderr)
         sys.exit(1)
 
-    print(f"Using backup target: {USB}")
-    print(f"Backup files will be written to: {USB / 'windows_backup'}")
-
     try:
-        with find_user_volumes(partitions) as volumes:
-            print(f"Found {len(volumes)} volume(s) with a Users folder.")
-            out_dir = get_source_backup_dir(volumes, USB / "windows_backup")
-            out_dir.mkdir(parents=True, exist_ok=True)
+        with log_terminal_output(USB / "windows_backup" / "logs") as log_path:
+            print(f"Terminal output is also being saved to: {log_path}")
+            print_hardware_security_status(bitlocker_partitions)
+            print(f"Using backup target: {USB}")
+            print(f"Backup files will be written to: {USB / 'windows_backup'}")
 
-            progress_file = out_dir / ".resume.jsonl"
-            if progress_file.exists():
-                resume = ask_to_resume(progress_file, volumes)
-            else:
-                resume = False
+            try:
+                with find_user_volumes(partitions) as volumes:
+                    print(f"Found {len(volumes)} volume(s) with a Users folder.")
+                    out_dir = get_source_backup_dir(volumes, USB / "windows_backup")
+                    out_dir.mkdir(parents=True, exist_ok=True)
 
-            if resume:
-                completed_files = load_completed_files(
-                    progress_file,
-                    sorted(volume.identity for volume in volumes),
+                    progress_file = out_dir / ".resume.jsonl"
+                    if progress_file.exists():
+                        resume = ask_to_resume(progress_file, volumes)
+                    else:
+                        resume = False
+
+                    if resume:
+                        completed_files = load_completed_files(
+                            progress_file,
+                            sorted(volume.identity for volume in volumes),
+                        )
+                    else:
+                        start_progress_file(progress_file, volumes)
+                        completed_files = {}
+
+                    remove_abandoned_temporary_files(out_dir)
+                    skipped_users: set[tuple[str, str]] = set()
+                    with capture_ctrl_space() as skip_listener:
+                        summary = save_directory_trees(
+                            volumes,
+                            out_dir,
+                            skip_listener,
+                            skipped_users,
+                        )
+                    required_gib = summary.total_bytes / (1024**3)
+                    print(
+                        f"Backup size: {required_gib:.2f} GiB "
+                        f"({summary.file_count:,} files)."
+                    )
+                    if skipped_users:
+                        skipped_names = ", ".join(
+                            sorted(user_name for _, user_name in skipped_users)
+                        )
+                        print(f"Skipped users for this run: {skipped_names}")
+
+                    print("\nCopying user folders to the backup destination...")
+                    copy_users_to_usb(
+                        volumes,
+                        out_dir,
+                        progress_file,
+                        completed_files,
+                        summary.total_bytes,
+                        skipped_users,
+                    )
+
+                    progress_file.unlink(missing_ok=True)
+                    print("\nBackup completed.")
+                    print(f"Directory trees and backup saved to: {out_dir}")
+            except (FileNotFoundError, RuntimeError) as error:
+                print(error, file=sys.stderr)
+                sys.exit(1)
+            except KeyboardInterrupt:
+                print(
+                    "\nBackup stopped. Completed files and progress were saved. "
+                    "Run the script again with the same source disk to choose whether "
+                    "to resume or start over.",
+                    file=sys.stderr,
                 )
-            else:
-                start_progress_file(progress_file, volumes)
-                completed_files = {}
-
-            remove_abandoned_temporary_files(out_dir)
-            skipped_users: set[tuple[str, str]] = set()
-            with capture_ctrl_space() as skip_listener:
-                summary = save_directory_trees(
-                    volumes,
-                    out_dir,
-                    skip_listener,
-                    skipped_users,
-                )
-            required_gib = summary.total_bytes / (1024**3)
-            print(
-                f"Backup size: {required_gib:.2f} GiB "
-                f"({summary.file_count:,} files)."
-            )
-            if skipped_users:
-                skipped_names = ", ".join(
-                    sorted(user_name for _, user_name in skipped_users)
-                )
-                print(f"Skipped users for this run: {skipped_names}")
-
-            print("\nCopying user folders to the backup destination...")
-            copy_users_to_usb(
-                volumes,
-                out_dir,
-                progress_file,
-                completed_files,
-                summary.total_bytes,
-                skipped_users,
-            )
-
-            progress_file.unlink(missing_ok=True)
-            print("\nBackup completed.")
-            print(f"Directory trees and backup saved to: {out_dir}")
-    except (FileNotFoundError, RuntimeError) as error:
-        print(error, file=sys.stderr)
-        sys.exit(1)
-    except KeyboardInterrupt:
+                sys.exit(130)
+    except OSError as error:
         print(
-            "\nBackup stopped. Completed files and progress were saved. "
-            "Run the script again with the same source disk to choose whether "
-            "to resume or start over.",
+            f"Backup or log I/O failed: {error}",
             file=sys.stderr,
         )
-        sys.exit(130)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
