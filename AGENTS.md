@@ -30,6 +30,8 @@ Treat backup data as private.
 
 ## Important behavior and constraints
 
+- The Debian system normally runs from a USB flash drive. Avoid unnecessary
+  sustained I/O or parallel disk work that could increase heat on that drive.
 - The normal backup copies eligible files under detected `Users` profiles.
   `AppData`, `ProgramData`, `Program Files`, and `Program Files (x86)` are
   excluded by default.

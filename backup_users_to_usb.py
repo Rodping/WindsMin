@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import errno
 import hashlib
 import json
 import ntpath
@@ -1271,15 +1272,43 @@ def copy_file_atomically(
     temporary_path = Path(temporary_name)
     try:
         with open(source, "rb") as source_file, open(temporary_path, "wb") as copied_file:
+            use_sendfile = hasattr(os, "sendfile")
             while True:
                 if cancel_event is not None:
                     raise_if_cancelled(cancel_event)
-                chunk = source_file.read(COPY_CHUNK_SIZE)
-                if not chunk:
-                    break
-                copied_file.write(chunk)
+                if use_sendfile:
+                    try:
+                        copied_bytes = os.sendfile(
+                            copied_file.fileno(),
+                            source_file.fileno(),
+                            None,
+                            COPY_CHUNK_SIZE,
+                        )
+                    except InterruptedError:
+                        continue
+                    except OSError as error:
+                        unsupported_errors = {
+                            errno.EINVAL,
+                            errno.ENOSYS,
+                            errno.EXDEV,
+                            errno.EOPNOTSUPP,
+                            errno.ENOTSUP,
+                            errno.EPERM,
+                        }
+                        if error.errno not in unsupported_errors:
+                            raise
+                        use_sendfile = False
+                        continue
+                    if not copied_bytes:
+                        break
+                else:
+                    chunk = source_file.read(COPY_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    copied_file.write(chunk)
+                    copied_bytes = len(chunk)
                 if progress_callback is not None:
-                    progress_callback(len(chunk))
+                    progress_callback(copied_bytes)
             shutil.copystat(source, temporary_path, follow_symlinks=False)
             copied_file.flush()
             os.fsync(copied_file.fileno())
