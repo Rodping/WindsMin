@@ -114,6 +114,12 @@ Backups are stored in a `windows_backup` directory on the selected partition:
     └── <device>_<user>_tree.txt         # One directory tree per profile
 ```
 
+Terminal output and errors from each backup run are also saved to a uniquely
+named `.log` file under `<backup partition>/WindsMin_backup/`. Output remains
+visible in the terminal. The log starts after the backup destination has been
+identified; failures that happen before that point can only be shown in the
+terminal.
+
 When multiple Windows installations are found, their profiles are placed under
 `OtherVolumes/<device>/Users/` to avoid mixing them. Make sure the data
 partition has enough free space for the files being copied. A destination

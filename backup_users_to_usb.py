@@ -12,8 +12,9 @@ import sys
 import tempfile
 import termios
 import threading
+import time
 import tty
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Generator, Iterator
@@ -59,6 +60,47 @@ class BackupSummary:
 
 class SkipCurrentUser(Exception):
     pass
+
+
+class TeeTextIO:
+    def __init__(self, terminal, log_file) -> None:
+        self.terminal = terminal
+        self.log_file = log_file
+
+    def write(self, text: str) -> int:
+        self.terminal.write(text)
+        self.log_file.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        self.terminal.flush()
+        self.log_file.flush()
+
+    def isatty(self) -> bool:
+        return self.terminal.isatty()
+
+    def fileno(self) -> int:
+        return self.terminal.fileno()
+
+    @property
+    def encoding(self):
+        return self.terminal.encoding
+
+    @property
+    def errors(self):
+        return self.terminal.errors
+
+
+@contextmanager
+def log_terminal_output(log_dir: Path) -> Generator[Path, None, None]:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    log_path = log_dir / f"backup_{timestamp}_{time.time_ns() % 1_000_000_000:09d}.log"
+    with open(log_path, "x", encoding="utf-8", buffering=1) as log_file:
+        stdout_tee = TeeTextIO(sys.stdout, log_file)
+        stderr_tee = TeeTextIO(sys.stderr, log_file)
+        with redirect_stdout(stdout_tee), redirect_stderr(stderr_tee):
+            yield log_path
 
 
 class CtrlSpaceSkipListener:
@@ -1195,80 +1237,89 @@ def main():
     try:
         partitions = list_partitions()
         bitlocker_partitions = detect_bitlocker_partitions(partitions)
-        print_hardware_security_status(bitlocker_partitions)
         USB = resolve_backup_root(partitions)
     except (FileNotFoundError, RuntimeError) as error:
         print(error, file=sys.stderr)
         sys.exit(1)
 
-    print(f"Using backup target: {USB}")
-    print(f"Backup files will be written to: {USB / 'windows_backup'}")
-
     try:
-        with find_user_volumes(partitions) as volumes:
-            print(f"Found {len(volumes)} volume(s) with a Users folder.")
-            out_dir = get_source_backup_dir(volumes, USB / "windows_backup")
-            out_dir.mkdir(parents=True, exist_ok=True)
+        with log_terminal_output(USB / "WindsMin_backup") as log_path:
+            print(f"Terminal output is also being saved to: {log_path}")
+            print_hardware_security_status(bitlocker_partitions)
+            print(f"Using backup target: {USB}")
+            print(f"Backup files will be written to: {USB / 'windows_backup'}")
 
-            progress_file = out_dir / ".resume.jsonl"
-            if progress_file.exists():
-                resume = ask_to_resume(progress_file, volumes)
-            else:
-                resume = False
+            try:
+                with find_user_volumes(partitions) as volumes:
+                    print(f"Found {len(volumes)} volume(s) with a Users folder.")
+                    out_dir = get_source_backup_dir(volumes, USB / "windows_backup")
+                    out_dir.mkdir(parents=True, exist_ok=True)
 
-            if resume:
-                completed_files = load_completed_files(
-                    progress_file,
-                    sorted(volume.identity for volume in volumes),
+                    progress_file = out_dir / ".resume.jsonl"
+                    if progress_file.exists():
+                        resume = ask_to_resume(progress_file, volumes)
+                    else:
+                        resume = False
+
+                    if resume:
+                        completed_files = load_completed_files(
+                            progress_file,
+                            sorted(volume.identity for volume in volumes),
+                        )
+                    else:
+                        start_progress_file(progress_file, volumes)
+                        completed_files = {}
+
+                    remove_abandoned_temporary_files(out_dir)
+                    skipped_users: set[tuple[str, str]] = set()
+                    with capture_ctrl_space() as skip_listener:
+                        summary = save_directory_trees(
+                            volumes,
+                            out_dir,
+                            skip_listener,
+                            skipped_users,
+                        )
+                    required_gib = summary.total_bytes / (1024**3)
+                    print(
+                        f"Backup size: {required_gib:.2f} GiB "
+                        f"({summary.file_count:,} files)."
+                    )
+                    if skipped_users:
+                        skipped_names = ", ".join(
+                            sorted(user_name for _, user_name in skipped_users)
+                        )
+                        print(f"Skipped users for this run: {skipped_names}")
+
+                    print("\nCopying user folders to the backup destination...")
+                    copy_users_to_usb(
+                        volumes,
+                        out_dir,
+                        progress_file,
+                        completed_files,
+                        summary.total_bytes,
+                        skipped_users,
+                    )
+
+                    progress_file.unlink(missing_ok=True)
+                    print("\nBackup completed.")
+                    print(f"Directory trees and backup saved to: {out_dir}")
+            except (FileNotFoundError, RuntimeError) as error:
+                print(error, file=sys.stderr)
+                sys.exit(1)
+            except KeyboardInterrupt:
+                print(
+                    "\nBackup stopped. Completed files and progress were saved. "
+                    "Run the script again with the same source disk to choose whether "
+                    "to resume or start over.",
+                    file=sys.stderr,
                 )
-            else:
-                start_progress_file(progress_file, volumes)
-                completed_files = {}
-
-            remove_abandoned_temporary_files(out_dir)
-            skipped_users: set[tuple[str, str]] = set()
-            with capture_ctrl_space() as skip_listener:
-                summary = save_directory_trees(
-                    volumes,
-                    out_dir,
-                    skip_listener,
-                    skipped_users,
-                )
-            required_gib = summary.total_bytes / (1024**3)
-            print(
-                f"Backup size: {required_gib:.2f} GiB "
-                f"({summary.file_count:,} files)."
-            )
-            if skipped_users:
-                skipped_names = ", ".join(
-                    sorted(user_name for _, user_name in skipped_users)
-                )
-                print(f"Skipped users for this run: {skipped_names}")
-
-            print("\nCopying user folders to the backup destination...")
-            copy_users_to_usb(
-                volumes,
-                out_dir,
-                progress_file,
-                completed_files,
-                summary.total_bytes,
-                skipped_users,
-            )
-
-            progress_file.unlink(missing_ok=True)
-            print("\nBackup completed.")
-            print(f"Directory trees and backup saved to: {out_dir}")
-    except (FileNotFoundError, RuntimeError) as error:
-        print(error, file=sys.stderr)
-        sys.exit(1)
-    except KeyboardInterrupt:
+                sys.exit(130)
+    except OSError as error:
         print(
-            "\nBackup stopped. Completed files and progress were saved. "
-            "Run the script again with the same source disk to choose whether "
-            "to resume or start over.",
+            f"Backup or log I/O failed: {error}",
             file=sys.stderr,
         )
-        sys.exit(130)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
