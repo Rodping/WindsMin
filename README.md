@@ -53,8 +53,8 @@ up separately.
 
 ## What is copied and excluded
 
-The script copies files under each detected `Users` folder, except directories
-whose names match one of these exclusions:
+By default, the script copies files under each detected `Users` folder, except
+directories whose names match one of these exclusions:
 
 - `AppData`
 - `Windows`
@@ -65,10 +65,25 @@ whose names match one of these exclusions:
 - `Default User`
 - `Public`
 
-The exclusions apply wherever those directory names appear in the profile
-tree. Excluded directories are omitted from the copy and the tree files. Tree
-files record names and directory structure only; they do not contain file
-contents. The script also skips symbolic links and junctions.
+By default, these directories are omitted from the copy. The profile tree
+reports omit excluded directories in every mode and record names and directory
+structure only, not file contents. The script also skips symbolic links and
+junctions.
+
+Run `sudo sh backup.sh --apps` to additionally copy each selected user's
+`AppData` and the Windows volume's `ProgramData`, `Program Files`, and
+`Program Files (x86)` directories when present. The extra application data is
+stored in the same profile paths for `AppData` and under
+`Applications/<device>/` for system-wide folders. Before copying these
+additional files, the script estimates required space and proceeds only if it
+can keep at least 5 GiB free on the backup destination. If space is
+insufficient, the normal profile backup remains completed, the optional copy
+is skipped, and progress is retained so the run can be resumed later.
+
+This is a file backup, not a way to reinstall or make copied applications run
+on another Windows installation. Programs may also depend on registry entries,
+services, drivers, licenses, or data outside these standard folders. Custom
+application install locations are not discovered automatically.
 
 Windows `.lnk` shortcut files are copied as ordinary files. During copying,
 the script saves any target it can read from the shortcut metadata to
@@ -111,6 +126,7 @@ Backups are stored in a `windows_backup` directory on the selected partition:
 └── source_<disk-set-id>/
     ├── Users/                          # Profiles from one Windows installation
     ├── OtherVolumes/<device>/Users/     # Profiles from other volumes/installations
+    ├── Applications/<device>/           # Optional --apps system folders
     └── <device>_<user>_tree.txt         # One directory tree per profile
 ```
 
@@ -208,9 +224,16 @@ From the project directory, run:
 sudo sh backup.sh
 ```
 
+To include AppData and the standard installed-application folders, run:
+
+```sh
+sudo sh backup.sh --apps
+```
+
 `backup.sh` updates Debian's package index, installs `python3`,
 `python3-tqdm`, `util-linux`, `ntfs-3g`, and `git` with `apt-get`, pulls the
-latest project changes with `git pull`, then starts the Python script. The
+latest project changes with `git pull`, then starts the Python script and
+forwards any supplied options such as `--apps`. The
 `blkid` utility is included in Debian's `util-linux` package. The script's
 Python dependency (`tqdm`) is installed as `python3-tqdm`; it does not need
 `pip install`. All other Python imports use the standard library. Package
@@ -221,6 +244,12 @@ the script directly as root:
 
 ```sh
 sudo python3 backup_users_to_usb.py
+```
+
+The optional application-data mode can also be requested directly:
+
+```sh
+sudo python3 backup_users_to_usb.py --apps
 ```
 
 The script does not require `/mnt/usb`; it selects the backup partition and

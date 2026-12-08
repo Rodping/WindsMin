@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import hashlib
 import json
 import ntpath
@@ -519,6 +520,7 @@ EXCLUDED_DIRS = {
     "Default User",
     "Public",
 }
+APPLICATIONS_FREE_SPACE_RESERVE = 5 * 1024**3
 NTFS_FILESYSTEMS = {"ntfs", "ntfs3"}
 MOUNTABLE_FILESYSTEMS = NTFS_FILESYSTEMS | {
     "exfat",
@@ -538,6 +540,16 @@ class UserVolume:
     identity: str
     root: Path
     is_windows_installation: bool
+
+
+@dataclass(frozen=True)
+class BackupTreeRoot:
+    source: Path
+    destination: Path
+    source_id: str
+    progress_key_prefix: str
+    report_path_prefix: Path
+    label: str
 
 
 def is_windows_root(path: Path) -> bool:
@@ -945,6 +957,7 @@ def ask_to_resume(progress_file: Path, volumes: list[UserVolume]) -> bool:
 def iter_backup_directories(
     users_root: Path,
     skipped_user_dirs: set[str] | None = None,
+    excluded_dirs: set[str] | frozenset[str] = EXCLUDED_DIRS,
 ) -> Iterator[tuple[Path, list[os.DirEntry[str]], list[os.DirEntry[str]]]]:
     pending = [users_root]
     while pending:
@@ -955,7 +968,7 @@ def iter_backup_directories(
         directories = []
         files = []
         for entry in entries:
-            if entry.name in EXCLUDED_DIRS or entry.is_symlink():
+            if entry.name in excluded_dirs or entry.is_symlink():
                 continue
             if (
                 current_root == users_root
@@ -970,6 +983,196 @@ def iter_backup_directories(
 
         yield current_root, directories, files
         pending.extend(Path(entry.path) for entry in reversed(directories))
+
+
+def get_application_backup_roots(
+    volumes: list[UserVolume],
+    dst: Path,
+    skipped_users: set[tuple[str, str]],
+) -> list[BackupTreeRoot]:
+    windows_volumes = [volume for volume in volumes if volume.is_windows_installation]
+    roots: list[BackupTreeRoot] = []
+
+    for volume in windows_volumes:
+        users_root = volume.root / "Users"
+        users_dst = get_backup_path(volume, len(windows_volumes), dst)
+        device_name = sanitize_filename(Path(volume.device).name or "unknown")
+
+        for user_dir in iter_real_user_dirs(users_root):
+            if (volume.identity, user_dir.name) in skipped_users:
+                continue
+            app_data = user_dir / "AppData"
+            if app_data.is_dir() and not app_data.is_symlink():
+                roots.append(
+                    BackupTreeRoot(
+                        source=app_data,
+                        destination=users_dst / user_dir.name / "AppData",
+                        source_id=volume.identity,
+                        progress_key_prefix=(
+                            f"{volume.identity}/{user_dir.name}/AppData"
+                        ),
+                        report_path_prefix=Path("Users") / user_dir.name / "AppData",
+                        label=f"{user_dir.name}/AppData",
+                    )
+                )
+
+        for directory_name in ("ProgramData", "Program Files", "Program Files (x86)"):
+            app_directory = volume.root / directory_name
+            if not app_directory.is_dir() or app_directory.is_symlink():
+                continue
+            roots.append(
+                BackupTreeRoot(
+                    source=app_directory,
+                    destination=dst / "Applications" / device_name / directory_name,
+                    source_id=volume.identity,
+                    progress_key_prefix=(
+                        f"{volume.identity}/Applications/{directory_name}"
+                    ),
+                    report_path_prefix=Path(directory_name),
+                    label=f"{directory_name} ({volume.device})",
+                )
+            )
+
+    return roots
+
+
+def summarize_application_roots(
+    roots: list[BackupTreeRoot],
+    completed_files: dict[str, dict],
+) -> tuple[BackupSummary, int]:
+    summary = BackupSummary()
+    net_additional_bytes = 0
+    peak_additional_bytes = 0
+
+    for root in roots:
+        for _, _, files in iter_backup_directories(
+            root.source,
+            excluded_dirs=frozenset(),
+        ):
+            for file_entry in files:
+                source_file = Path(file_entry.path)
+                source_stat = file_entry.stat(follow_symlinks=False)
+                relative_path = source_file.relative_to(root.source)
+                destination = root.destination / relative_path
+                progress_key = (
+                    f"{root.progress_key_prefix}/{relative_path.as_posix()}"
+                )
+                signature = {
+                    "size": source_stat.st_size,
+                    "mtime_ns": source_stat.st_mtime_ns,
+                }
+                summary.add_file(source_stat.st_size)
+                if (
+                    completed_files.get(progress_key) == signature
+                    and destination.is_file()
+                    and destination.stat().st_size == source_stat.st_size
+                ):
+                    continue
+
+                existing_size = (
+                    destination.stat().st_size if destination.is_file() else 0
+                )
+                peak_additional_bytes = max(
+                    peak_additional_bytes,
+                    net_additional_bytes + source_stat.st_size,
+                )
+                net_additional_bytes += source_stat.st_size - existing_size
+
+    return summary, peak_additional_bytes
+
+
+def require_application_backup_space(destination: Path, required_bytes: int) -> None:
+    free_bytes = shutil.disk_usage(destination).free
+    required_with_reserve = required_bytes + APPLICATIONS_FREE_SPACE_RESERVE
+    if free_bytes < required_with_reserve:
+        raise RuntimeError(
+            "The normal user backup is complete, but --apps was not started: "
+            f"the application data needs up to {required_bytes / 1024**3:.2f} GiB "
+            f"of additional space and at least 5 GiB must remain free. "
+            f"Available now: {free_bytes / 1024**3:.2f} GiB."
+        )
+
+
+def copy_application_roots(
+    roots: list[BackupTreeRoot],
+    progress_file: Path,
+    completed_files: dict[str, dict],
+    total_bytes: int,
+    shortcut_report: Path,
+) -> None:
+    shortcut_counts = {"resolved": 0, "unresolved": 0, "read_error": 0}
+    print("Copying AppData and installed application folders...")
+
+    with tqdm(
+        total=total_bytes,
+        desc="Copying apps",
+        bar_format="{desc}: {percentage:3.0f}%",
+        mininterval=3,
+        dynamic_ncols=True,
+    ) as pbar, open(progress_file, "a", encoding="utf-8") as progress_handle, open(
+        shortcut_report,
+        "a",
+        encoding="utf-8",
+    ) as shortcut_handle:
+        journal = ProgressJournal(progress_handle)
+        try:
+            for root in roots:
+                print(f"Copying {root.label}...")
+                for current_root, directories, files in iter_backup_directories(
+                    root.source,
+                    excluded_dirs=frozenset(),
+                ):
+                    relative_root = current_root.relative_to(root.source)
+                    target_dir = root.destination / relative_root
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    for directory in directories:
+                        (target_dir / directory.name).mkdir(exist_ok=True)
+
+                    for file_entry in files:
+                        source_file = Path(file_entry.path)
+                        source_stat = file_entry.stat(follow_symlinks=False)
+                        relative_path = source_file.relative_to(root.source)
+                        destination = root.destination / relative_path
+                        progress_key = (
+                            f"{root.progress_key_prefix}/{relative_path.as_posix()}"
+                        )
+                        signature = {
+                            "size": source_stat.st_size,
+                            "mtime_ns": source_stat.st_mtime_ns,
+                        }
+
+                        if source_file.suffix.casefold() == ".lnk":
+                            status = save_shortcut_target(
+                                shortcut_handle,
+                                source_file,
+                                root.source_id,
+                                root.report_path_prefix / relative_path,
+                            )
+                            shortcut_counts[status] += 1
+
+                        if (
+                            completed_files.get(progress_key) == signature
+                            and destination.is_file()
+                            and destination.stat().st_size == signature["size"]
+                        ):
+                            pbar.update(signature["size"])
+                            continue
+
+                        copy_file_atomically(source_file, destination)
+                        journal.record(progress_key, signature, destination.parent)
+                        completed_files[progress_key] = signature
+                        pbar.update(signature["size"])
+        finally:
+            journal.sync()
+            shortcut_handle.flush()
+            os.fsync(shortcut_handle.fileno())
+        pbar.refresh()
+    print(
+        "Application data copy complete. "
+        f"Shortcut targets: {shortcut_counts['resolved']} resolved, "
+        f"{shortcut_counts['unresolved']} unresolved, "
+        f"{shortcut_counts['read_error']} read errors."
+    )
 
 
 def copy_file_atomically(source: Path, destination: Path) -> None:
@@ -1231,9 +1434,25 @@ def copy_users_to_usb(
     )
 
 
-def main():
+def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Back up Windows user profiles to the selected USB drive."
+    )
+    parser.add_argument(
+        "--apps",
+        action="store_true",
+        help=(
+            "also back up user AppData, ProgramData, Program Files, and "
+            "Program Files (x86), while preserving a 5 GiB free-space reserve"
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None):
     global USB
 
+    args = parse_arguments(argv)
     try:
         partitions = list_partitions()
         bitlocker_partitions = detect_bitlocker_partitions(partitions)
@@ -1300,8 +1519,41 @@ def main():
                         skipped_users,
                     )
 
+                    if args.apps:
+                        app_roots = get_application_backup_roots(
+                            volumes,
+                            out_dir,
+                            skipped_users,
+                        )
+                        app_summary, app_required_bytes = summarize_application_roots(
+                            app_roots,
+                            completed_files,
+                        )
+                        app_size_gib = app_summary.total_bytes / (1024**3)
+                        print(
+                            f"Optional application data: {app_size_gib:.2f} GiB across "
+                            f"{app_summary.file_count:,} files."
+                        )
+                        if app_roots:
+                            require_application_backup_space(
+                                out_dir,
+                                app_required_bytes,
+                            )
+                            copy_application_roots(
+                                app_roots,
+                                progress_file,
+                                completed_files,
+                                app_summary.total_bytes,
+                                out_dir / "shortcut_targets.jsonl",
+                            )
+                        else:
+                            print("No AppData or standard application folders found.")
+
                     progress_file.unlink(missing_ok=True)
-                    print("\nBackup completed.")
+                    print(
+                        "\nBackup completed"
+                        + (" with application data." if args.apps else ".")
+                    )
                     print(f"Directory trees and backup saved to: {out_dir}")
             except (FileNotFoundError, RuntimeError) as error:
                 print(error, file=sys.stderr)
