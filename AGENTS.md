@@ -52,6 +52,10 @@ Treat backup data as private.
 - The script mounts source partitions read-only when it mounts them itself.
   Preserve that safety property. It must not format disks or delete unrelated
   destination data.
+- The resume journal is kept after successful backups so later runs can skip
+  unchanged files (for example, adding `--apps` after a normal backup).
+  When upgrading from a version that removed the journal after success, offer
+  to reuse only destination files matching source size and modification time.
 - The launcher installs `python3`, `python3-tqdm`, `util-linux`, `ntfs-3g`,
   and `git`. Python modules other than `tqdm` are from the standard library.
   Package installation and `git pull` are best effort; do not describe them as

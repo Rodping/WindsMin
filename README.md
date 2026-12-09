@@ -148,9 +148,14 @@ as exFAT for larger backups.
 
 ## Resume interrupted backups
 
-The script records completed files in a progress file inside the source backup.
-After a power loss or `Ctrl+C`, rerunning it for the same source disk offers
-`resume` or `start over`.
+The script records completed files in a progress file inside the source backup
+and keeps that index after a successful run. On later runs for the same source
+disks, it offers to reuse completed files or start over. For example, after a
+normal backup, run `sudo sh backup.sh --apps` and choose to reuse completed
+files; the normal user files are checked and skipped, and application data is
+added. If a previous version completed a backup without leaving an index, the
+script offers to rebuild one by matching existing destination files to source
+size and modification time.
 
 Resume skips files only when:
 

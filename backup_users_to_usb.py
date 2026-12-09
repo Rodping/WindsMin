@@ -1030,17 +1030,39 @@ class ProgressJournal:
 
 
 def ask_to_resume(progress_file: Path, volumes: list[UserVolume]) -> bool:
-    print(f"Found an unfinished backup: {progress_file.parent}")
+    print(f"Found saved backup progress: {progress_file.parent}")
     print(
         "Current source disks: "
         + ", ".join(f"{volume.device} (ID {volume.identity})" for volume in volumes)
     )
     try:
-        answer = input("Resume that backup? [Y/n] ").strip().lower()
+        answer = input("Reuse completed files and resume? [Y/n] ").strip().lower()
     except EOFError as error:
         raise RuntimeError(
             "An unfinished backup exists, but no interactive terminal is available. "
             "Run the script interactively to choose resume or restart."
+        ) from error
+    return answer not in {"n", "no"}
+
+
+def has_existing_user_backup(volumes: list[UserVolume], dst: Path) -> bool:
+    windows_volume_count = sum(volume.is_windows_installation for volume in volumes)
+    return any(
+        get_backup_path(volume, windows_volume_count, dst).is_dir()
+        for volume in volumes
+    )
+
+
+def ask_to_reuse_existing_backup() -> bool:
+    print("Existing user backup files were found without a resume index.")
+    try:
+        answer = input(
+            "Reuse files matching source size and modification time? [Y/n] "
+        ).strip().lower()
+    except EOFError as error:
+        raise RuntimeError(
+            "Existing backup files were found, but no interactive terminal is "
+            "available to choose whether to reuse them."
         ) from error
     return answer not in {"n", "no"}
 
@@ -1507,6 +1529,7 @@ def copy_users_to_usb(
     total_bytes: int,
     skipped_users: set[tuple[str, str]],
     cancel_event: threading.Event,
+    reuse_existing: bool = False,
 ) -> None:
     windows_volume_count = sum(volume.is_windows_installation for volume in volumes)
     shortcut_report = dst / "shortcut_targets.jsonl"
@@ -1577,6 +1600,26 @@ def copy_users_to_usb(
                         ):
                             pbar.update(signature["size"])
                             continue
+                        if (
+                            reuse_existing
+                            and saved_signature is None
+                            and destination.is_file()
+                            and not destination.is_symlink()
+                        ):
+                            destination_stat = destination.stat()
+                            if (
+                                destination_stat.st_size == signature["size"]
+                                and destination_stat.st_mtime_ns
+                                == signature["mtime_ns"]
+                            ):
+                                journal.record(
+                                    progress_key,
+                                    signature,
+                                    destination.parent,
+                                )
+                                completed_files[progress_key] = signature
+                                pbar.update(signature["size"])
+                                continue
 
                         copy_file_atomically(
                             source_file,
@@ -1655,6 +1698,7 @@ def run_backup_workflow(
     resume: bool,
     include_apps: bool,
     cancel_event: threading.Event,
+    reuse_existing: bool = False,
 ) -> None:
     raise_if_cancelled(cancel_event)
     if resume:
@@ -1695,6 +1739,7 @@ def run_backup_workflow(
         summary.total_bytes,
         skipped_users,
         cancel_event,
+        reuse_existing,
     )
 
     if include_apps:
@@ -1723,7 +1768,6 @@ def run_backup_workflow(
             print("No AppData or standard application folders found.")
 
     raise_if_cancelled(cancel_event)
-    progress_file.unlink(missing_ok=True)
     print("\nBackup completed" + (" with application data." if include_apps else "."))
     print(f"Directory trees and backup saved to: {out_dir}")
 
@@ -1764,6 +1808,12 @@ def main(argv: list[str] | None = None):
                         if progress_file.exists()
                         else False
                     )
+                    reuse_existing = (
+                        not resume
+                        and not progress_file.exists()
+                        and has_existing_user_backup(volumes, out_dir)
+                        and ask_to_reuse_existing_backup()
+                    )
                     cancel_event = threading.Event()
                     run_in_background(
                         lambda: run_backup_workflow(
@@ -1773,6 +1823,7 @@ def main(argv: list[str] | None = None):
                             resume,
                             args.apps,
                             cancel_event,
+                            reuse_existing,
                         ),
                         cancel_event,
                     )
