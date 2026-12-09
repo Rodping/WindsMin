@@ -36,7 +36,16 @@ To disable the timestamped terminal-output log, add `--no-logs` (or
 sudo sh backup.sh --no-logs
 ```
 
-Options can be combined, for example `sudo sh backup.sh --apps --no-logs`.
+To power off automatically after a successful backup, add `--poweroff`. The
+script shows a 5-second countdown; pressing `Ctrl+C` during the countdown
+cancels shutdown without stopping or undoing the completed backup:
+
+```sh
+sudo sh backup.sh --poweroff
+```
+
+Options can be combined, for example
+`sudo sh backup.sh --apps --no-logs --poweroff`.
 
 The launcher best-effort updates packages and the local repository, then starts
 `backup_users_to_usb.py`. It does not require `/mnt/usb`; the backup target is

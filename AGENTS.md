@@ -56,6 +56,10 @@ Treat backup data as private.
   and `git`. Python modules other than `tqdm` are from the standard library.
   Package installation and `git pull` are best effort; do not describe them as
   guaranteed successful.
+- `--poweroff` requests system shutdown only after a successful backup and
+  source-volume cleanup. It requires root privileges, shows a five-second
+  cancellable countdown, and must not power off after a failed or interrupted
+  backup.
 - The deletion tool only targets matching source backup directories and asks
   for exact confirmation. Preserve its narrow deletion boundary.
 

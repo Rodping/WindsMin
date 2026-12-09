@@ -1617,7 +1617,35 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="do not save terminal output to a log file",
     )
+    parser.add_argument(
+        "--poweroff",
+        action="store_true",
+        help="power off the system 5 seconds after a successful backup",
+    )
     return parser.parse_args(argv)
+
+
+def poweroff_after_countdown(seconds: int = 5) -> bool:
+    print("System will power off after the backup.", flush=True)
+    for remaining in range(seconds, 0, -1):
+        print(f"\r{remaining} sec to poweroff", end="", flush=True)
+        try:
+            time.sleep(1)
+        except KeyboardInterrupt:
+            print("\nPoweroff cancelled; the system will remain on.", flush=True)
+            return False
+
+    print("\nPowering off...", flush=True)
+    result = subprocess.run(
+        ["systemctl", "poweroff"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        message = result.stderr.strip() or f"exit status {result.returncode}"
+        raise RuntimeError(f"Could not power off the system: {message}")
+    return True
 
 
 def run_backup_workflow(
@@ -1759,6 +1787,12 @@ def main(argv: list[str] | None = None):
             except (FileNotFoundError, RuntimeError) as error:
                 print(error, file=sys.stderr)
                 sys.exit(1)
+            if args.poweroff:
+                try:
+                    poweroff_after_countdown()
+                except RuntimeError as error:
+                    print(error, file=sys.stderr)
+                    sys.exit(1)
     except OSError as error:
         print(
             f"Backup or log I/O failed: {error}",
